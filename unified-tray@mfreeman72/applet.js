@@ -3091,12 +3091,14 @@ class UnifiedTrayApplet extends Applet.Applet {
         this.menu.close(false);
         if (this.overflowMenu)
             this.overflowMenu.close(false);
+        this._setOverflowDropHighlight(false);
         this._dragOrder = this.manager_container.get_children();
         this._dropAccepted = false;
         entry.actor.opacity = 110;
     }
 
     dragEnded(entry) {
+        this._setOverflowDropHighlight(false);
         entry.actor.opacity = 255;
         if (!this._dropAccepted && this._dragOrder) {
             /* Dropped somewhere else: back to the order before the drag */
@@ -3137,6 +3139,40 @@ class UnifiedTrayApplet extends Applet.Applet {
         this._saveOrder();
         this._dropAccepted = true;
         return true;
+    }
+
+    /*
+     * Dropping an icon on the hidden icons button puts it in the hidden icons menu instead of the panel.
+     * The button is its own drop target, so Cinnamon offers it the drop before the icon box behind it.
+     */
+    handleOverflowDragOver(source, dragActor, x, y) {
+        if (!(source instanceof TrayEntry) || !this.autohideEnabled)
+            return DND.DragMotionResult.CONTINUE;
+        this._setOverflowDropHighlight(true);
+        return DND.DragMotionResult.MOVE_DROP;
+    }
+
+    acceptOverflowDrop(source) {
+        this._setOverflowDropHighlight(false);
+        if (!(source instanceof TrayEntry) || !this.autohideEnabled || source.destroyed)
+            return false;
+        /*
+         * The order is not saved: dragEnded() puts the icons back where they were, so the icon returns to
+         * its old place when it comes back to the panel.
+         */
+        this.hideNow(source);
+        return true;
+    }
+
+    /* The button lights up while an icon is dragged over it */
+    _setOverflowDropHighlight(on) {
+        let button = this.overflowButton;
+        if (!button)
+            return;
+        if (on)
+            button.add_style_class_name("unified-tray-drop");
+        else
+            button.remove_style_class_name("unified-tray-drop");
     }
 
     /* Remember the current order of the icons */
@@ -3935,6 +3971,15 @@ class UnifiedTrayApplet extends Applet.Applet {
             return EVENT_STOP;
         });
         this.overflowButton = button;
+        /*
+         * An icon dropped on the button goes to the hidden icons menu. The button is its own drop target,
+         * so Cinnamon offers it the drop before the icon box behind it (see handleOverflowDragOver).
+         */
+        button._delegate = {
+            handleDragOver: (...args) => this.handleOverflowDragOver(...args),
+            handleDragOut: () => this._setOverflowDropHighlight(false),
+            acceptDrop: (...args) => this.acceptOverflowDrop(...args)
+        };
         this.manager_container.insert_child_at_index(button, 0);
         this._updateOverflowIcon();
     }
