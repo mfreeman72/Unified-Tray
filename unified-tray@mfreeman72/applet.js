@@ -87,6 +87,8 @@ function warn(msg, e) {
  * menu) and resumed, in sync with the pointer, when the menu closes.
  */
 function _setHighlight(actor, on) {
+    if (!actor)
+        return;
     if (on) {
         if (actor._menuHighlight)
             return;
@@ -181,6 +183,63 @@ function bytesToString(data) {
     return ByteArray.toString(data);
 }
 
+/*
+ * Files are read and written asynchronously: a synchronous read or write blocks the
+ * whole shell until the disk answers.
+ */
+function readFileAsync(path, cb) {
+    Gio.File.new_for_path(path).load_contents_async(null, (file, res) => {
+        let text = null;
+        try {
+            let [, data] = file.load_contents_finish(res);
+            text = bytesToString(data);
+        } catch (e) { /* missing or not readable */ }
+        cb(text);
+    });
+}
+
+function writeBytesAsync(path, bytes, cb) {
+    let file = Gio.File.new_for_path(path);
+    let write = () => {
+        file.replace_contents_async(new GLib.Bytes(bytes), null, false,
+            Gio.FileCreateFlags.REPLACE_DESTINATION, null, (f, res) => {
+                let ok = true;
+                try {
+                    f.replace_contents_finish(res);
+                } catch (e) {
+                    ok = false;
+                    warn("could not store " + path, e);
+                }
+                if (cb)
+                    cb(ok);
+            });
+    };
+    let dir = file.get_parent();
+    if (!dir) {
+        write();
+        return;
+    }
+    dir.make_directory_async(GLib.PRIORITY_DEFAULT, null, (d, res) => {
+        try {
+            d.make_directory_finish(res);
+        } catch (e) { /* it is there already */ }
+        write();
+    });
+}
+
+function writeFileAsync(path, text) {
+    let bytes = typeof TextEncoder !== "undefined" ? new TextEncoder().encode(text) : ByteArray.fromString(text);
+    writeBytesAsync(path, bytes);
+}
+
+function deleteFileAsync(path) {
+    Gio.File.new_for_path(path).delete_async(GLib.PRIORITY_DEFAULT, null, (f, res) => {
+        try {
+            f.delete_finish(res);
+        } catch (e) { /* it is gone already */ }
+    });
+}
+
 /* Async D-Bus call on the session bus; cb(variant|null, error|null) */
 function sessionCall(busName, path, iface, method, params, replyType, cb) {
     Gio.DBus.session.call(
@@ -212,15 +271,84 @@ function getBusPid(name, cb) {
         });
 }
 
-function readCmdline(pid) {
+/*
+ * Call onHit() when one of an entry's own windows is mapped, unminimized or focused. A popup window
+ * (a menu) never counts as a window here. Returns a function that stops watching.
+ */
+function watchEntryWindows(entry, onHit) {
+    let ids = [];
+    let hit = (win) => {
+        try {
+            if (win && !win.is_override_redirect() && entry.windowMatches(win))
+                onHit();
+        } catch (e) { /* ignore */ }
+    };
+    let watch = (obj, signal, fn) => {
+        try {
+            ids.push([obj, obj.connect(signal, fn)]);
+        } catch (e) { /* observation is best effort */ }
+    };
+    watch(global.window_manager, "map", (wm, actor) => hit(actor.meta_window));
+    watch(global.window_manager, "unminimize", (wm, actor) => hit(actor.meta_window));
+    watch(global.display, "notify::focus-window", () => hit(global.display.focus_window));
+    return () => {
+        for (let [obj, id] of ids) {
+            try {
+                obj.disconnect(id);
+            } catch (e) { /* already gone */ }
+        }
+        ids = [];
+    };
+}
+
+/*
+ * Watch the popup windows of a process as they appear (used to keep an application's own menu
+ * invisible, and to see whether a menu of it is open). hide: keep each popup invisible.
+ * Returns { popups, count(), stop(), reveal() }.
+ */
+function watchPopups(pid, hide) {
+    let popups = new Set();
+    let ids = [];
     try {
-        let [ok, data] = GLib.file_get_contents("/proc/" + pid + "/cmdline");
-        if (!ok)
-            return [];
-        return bytesToString(data).split("\0").filter(s => s.length > 0);
-    } catch (e) {
-        return [];
-    }
+        ids.push([global.window_manager, global.window_manager.connect("map", (wm, actor) => {
+            try {
+                let win = actor.meta_window;
+                if (!win || win.get_pid() !== pid || !win.is_override_redirect())
+                    return;
+                if (hide)
+                    actor.opacity = 0;
+                popups.add(actor);
+                actor.connect("destroy", () => popups.delete(actor));
+            } catch (e) { /* ignore */ }
+        })]);
+    } catch (e) { /* ignore */ }
+    let stop = () => {
+        for (let [obj, id] of ids) {
+            try {
+                obj.disconnect(id);
+            } catch (e) { /* already gone */ }
+        }
+        ids = [];
+    };
+    return {
+        popups: popups,
+        count: () => popups.size,
+        stop: stop,
+        reveal: () => {
+            stop();
+            for (let actor of popups) {
+                try {
+                    actor.opacity = 255;
+                } catch (e) { /* ignore */ }
+            }
+        }
+    };
+}
+
+function readCmdlineAsync(pid, cb) {
+    readFileAsync("/proc/" + pid + "/cmdline", (text) => {
+        cb(text ? text.split("\0").filter(s => s.length > 0) : []);
+    });
 }
 
 const GENERIC_PROCS = /^(python[\d.]*|sh|bash|dash|env|java|node|nodejs|electron|perl|ruby|wine|wine64|flatpak|snap|bwrap|dbus-launch|mono|xdg-.*)$/;
@@ -271,10 +399,10 @@ function exeScore(k, token) {
     return k.launcher ? 1 : 2;
 }
 
-/* Map a process id to its .desktop application (name + icon), best effort. */
-function resolveApp(pid) {
+/* Map a command line to its .desktop application (name + icon), best effort. */
+function appFromCmdline(args) {
     let tokens = [];
-    for (let a of readCmdline(pid).slice(0, 4)) {
+    for (let a of (args || []).slice(0, 4)) {
         if (a.startsWith("-"))
             continue;
         let t = GLib.path_get_basename(a).toLowerCase().replace(/\.(py|pyc|sh|js|exe|appimage|desktop|bin)$/, "");
@@ -287,6 +415,10 @@ function resolveApp(pid) {
             return app;
     }
     return null;
+}
+
+function resolveAppAsync(pid, cb) {
+    readCmdlineAsync(pid, (args) => cb(appFromCmdline(args)));
 }
 
 /* Find the application whose id, executable, name or window class equals one of the hints */
@@ -381,18 +513,22 @@ function pickPixmap(pixmaps, size) {
 
 let _pixmapCounter = 0;
 
-/* Returns the path of a PNG written from the pixmap, or null. */
-function savePixmapFile(pixmaps, size, tag, oldPath) {
+/* Hands the path of a PNG written from the pixmap to `cb`, or null. */
+function savePixmapFile(pixmaps, size, tag, oldPath, cb) {
     let best = pickPixmap(pixmaps, size);
-    if (!best)
-        return null;
+    if (!best) {
+        cb(null);
+        return;
+    }
     let w = best[0];
     let h = best[1];
     let data = best[2];
     if (!(data instanceof Uint8Array))
         data = Uint8Array.from(data);
-    if (data.length < w * h * 4)
-        return null;
+    if (data.length < w * h * 4) {
+        cb(null);
+        return;
+    }
 
     let rgba = new Uint8Array(w * h * 4);
     for (let i = 0; i < w * h; i++) {
@@ -403,23 +539,28 @@ function savePixmapFile(pixmaps, size, tag, oldPath) {
         rgba[o + 3] = data[o];
     }
 
+    let png;
     try {
         let pb = GdkPixbuf.Pixbuf.new_from_bytes(new GLib.Bytes(rgba),
             GdkPixbuf.Colorspace.RGB, true, 8, w, h, w * 4);
-        let dir = GLib.build_filenamev([GLib.get_user_cache_dir(), "unified-tray"]);
-        GLib.mkdir_with_parents(dir, 0o755);
-        let path = GLib.build_filenamev([dir, tag.replace(/[^A-Za-z0-9_.-]/g, "_") + "-" + (++_pixmapCounter) + ".png"]);
-        pb.savev(path, "png", [], []);
-        if (oldPath) {
-            try {
-                Gio.File.new_for_path(oldPath).delete(null);
-            } catch (e) { /* ignore */ }
-        }
-        return path;
+        [, png] = pb.save_to_bufferv("png", [], []);
     } catch (e) {
-        warn("could not store icon pixmap", e);
-        return null;
+        warn("could not make an icon file", e);
+        cb(null);
+        return;
     }
+
+    let path = GLib.build_filenamev([GLib.get_user_cache_dir(), "unified-tray",
+        tag.replace(/[^A-Za-z0-9_.-]/g, "_") + "-" + (++_pixmapCounter) + ".png"]);
+    writeBytesAsync(path, png, (ok) => {
+        if (!ok) {
+            cb(null);
+            return;
+        }
+        if (oldPath)
+            deleteFileAsync(oldPath);
+        cb(path);
+    });
 }
 
 /* ------------------------------------------------------------------------ */
@@ -583,8 +724,10 @@ class MenuBuilder {
     }
 
     _visibleItems(node) {
-        let kids = (node && node[2]) || [];
-        return kids.filter(k => k[1].visible !== false && k[1].type !== "separator");
+        return ((node && node[2]) || []).filter(k => {
+            let p = k[1] || {};
+            return p.visible !== false && p.type !== "separator";
+        });
     }
 
     populate(shell) {
@@ -607,8 +750,10 @@ class MenuBuilder {
     _buildChildren(shell, node) {
         let kids = node[2] || [];
         /* Only radio items have a mark in front of the label (checkmark items get a switch at the end) */
-        let anyRadio = kids.some(k => k[1].visible !== false && k[1].type !== "separator" &&
-            k[1]["toggle-type"] === "radio");
+        let anyRadio = kids.some(k => {
+            let p = k[1] || {};
+            return p.visible !== false && p.type !== "separator" && p["toggle-type"] === "radio";
+        });
         let pendingSeparator = false;
         let any = false;
         for (let kid of kids) {
@@ -734,7 +879,7 @@ class DBusMenuClient extends MenuBuilder {
             this.changeTimer = 0;
             if (!this.destroyed)
                 this.onExternalChange();
-            return false;
+            return GLib.SOURCE_REMOVE;
         });
     }
 
@@ -785,7 +930,7 @@ class DBusMenuClient extends MenuBuilder {
             this.resyncTimer = 0;
             if (!this.destroyed)
                 this.onExternalChange();
-            return false;
+            return GLib.SOURCE_REMOVE;
         });
     }
 
@@ -1046,7 +1191,7 @@ class GtkMenuBridge {
                 timer = 0;
                 this.pending.delete(req);
                 finish(null, "timeout");
-                return false;
+                return GLib.SOURCE_REMOVE;
             });
         }
         try {
@@ -1385,7 +1530,7 @@ class TrayEntry {
         timer = Mainloop.timeout_add(1000, () => {
             timer = 0;
             run();
-            return false;
+            return GLib.SOURCE_REMOVE;
         });
         if (!this._releaseWaiters)
             this._releaseWaiters = [];
@@ -1449,11 +1594,22 @@ class TrayEntry {
             if (this.destroyed)
                 return;
             this.pid = pid;
-            if (pid)
-                this.appInfo = resolveApp(pid);
-            this.processResolved = true;
-            if (cb)
-                cb(pid);
+            let finish = () => {
+                if (this.destroyed)
+                    return;
+                this.processResolved = true;
+                if (cb)
+                    cb(pid);
+            };
+            if (!pid) {
+                finish();
+                return;
+            }
+            resolveAppAsync(pid, (app) => {
+                if (app && !this.destroyed)
+                    this.appInfo = app;
+                finish();
+            });
         });
     }
 
@@ -1466,6 +1622,29 @@ class TrayEntry {
         return titleCase(name ? name : _("application"));
     }
 
+    /* "Show application menu": hand the click on to the application itself */
+    addNativeMenuItem(menu, open) {
+        let item = makeMenuItem(_("Show application menu"), null);
+        item.connect("activate", () => Mainloop.timeout_add(150, () => {
+            if (!this.destroyed)
+                open();
+            return GLib.SOURCE_REMOVE;
+        }));
+        menu.addMenuItem(item);
+        return item;
+    }
+
+    /* A menu that was read, below the "Open ..." entry and its separator */
+    addMenuItems(menu, source, open) {
+        if (open)
+            this.addOpenItem(menu, open);
+        if (source) {
+            if (open)
+                menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
+            source.populate(menu);
+        }
+    }
+
     addOpenItem(menu, callback) {
         let icon = null;
         if (this.appInfo && this.appInfo.gicon) {
@@ -1475,7 +1654,7 @@ class TrayEntry {
                 icon_type: St.IconType.FULLCOLOR
             });
         }
-        let item = makeMenuItem(_("Open %s").replace("%s", this.displayName()), icon);
+        let item = makeMenuItem(_("Open %s").format(this.displayName()), icon);
         item.connect("activate", callback);
         menu.addMenuItem(item);
         return !!icon;
@@ -1573,7 +1752,7 @@ class TrayEntry {
                     opts.onNoPopup();
                 finish(true);
             }
-            return false;
+            return GLib.SOURCE_REMOVE;
         });
 
         try {
@@ -1611,7 +1790,7 @@ class TrayEntry {
                         applet.menuContentChanged(this);
                     else
                         finish(true);
-                    return false;
+                    return GLib.SOURCE_REMOVE;
                 });
             } else if (late) {
                 hider.stop();   // there really was no popup
@@ -1621,7 +1800,7 @@ class TrayEntry {
                 Mainloop.timeout_add(300, () => {
                     hider.stop();
                     finish(true);
-                    return false;
+                    return GLib.SOURCE_REMOVE;
                 });
             } else {
                 warn("could not read the native menu of " + this.displayName() + ": " + (err || "no items"));
@@ -1755,7 +1934,7 @@ class SniEntry extends TrayEntry {
         this.refreshTimer = Mainloop.timeout_add(60, () => {
             this.refreshTimer = 0;
             this._fetchProps();
-            return false;
+            return GLib.SOURCE_REMOVE;
         });
     }
 
@@ -1774,7 +1953,7 @@ class SniEntry extends TrayEntry {
                             this._retryTimer = 0;
                             if (!this.destroyed)
                                 this._fetchProps();
-                            return false;
+                            return GLib.SOURCE_REMOVE;
                         });
                     } else {
                         warn("could not read properties of " + this.busName, err);
@@ -1839,11 +2018,17 @@ class SniEntry extends TrayEntry {
             let best = pickPixmap(pix, 64 * global.ui_scale);
             let key = best ? best[0] + "x" + best[1] + ":" + hashBytes(best[2]) : "";
             if (key !== this.pixmapKey || !this.pixmapPath) {
-                let path = savePixmapFile(pix, 64 * global.ui_scale, this.busName, this.pixmapPath);
-                if (path) {
+                this.pixmapKey = key;
+                savePixmapFile(pix, 64 * global.ui_scale, this.busName, this.pixmapPath, (path) => {
+                    if (this.destroyed)
+                        return;
+                    if (!path) {
+                        this.pixmapKey = "";   // try again on the next refresh
+                        return;
+                    }
                     this.pixmapPath = path;
-                    this.pixmapKey = key;
-                }
+                    this.setIconName(path);
+                });
             }
             iconName = this.pixmapPath;
         }
@@ -1936,36 +2121,21 @@ class SniEntry extends TrayEntry {
             source = client;
         else if (this.gtkItems)
             source = new GtkMenuSource(this.gtkItems, this);
-        let hasItems = !!source;
         let name = this.displayName();
         let isMenuOnly = !!this.props.ItemIsMenu;
 
         /* "Open <app>" is only added in "Show the menu" mode; never if the menu already has such an entry */
-        let wantOpen = this.applet.showOpenEntry && !isMenuOnly && this.hasActivate && !this.openSuppressed();
-        if (wantOpen && hasItems && source.hasOpenLikeItem(name))
-            wantOpen = false;
+        let wantOpen = this.applet.showOpenEntry && !isMenuOnly && this.hasActivate && !this.openSuppressed() &&
+            !(source && source.hasOpenLikeItem(name));
 
-        /* The "Open" entry sits above a separator, so its icon doesn't indent the items below */
-        if (wantOpen)
-            this.addOpenItem(menu, () => this.activate());
-
-        if (this.hasDbusMenu() && !hasItems)
+        if (this.hasDbusMenu() && !source)
             warn("dbusmenu " + this.props.Menu + " of " + this.busName + " returned no visible items");
 
-        if (hasItems) {
-            if (wantOpen)
-                menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
-            source.populate(menu);
+        if (source) {
+            this.addMenuItems(menu, source, wantOpen ? () => this.activate() : null);
         } else if (isMenuOnly || !wantOpen) {
             /* No dbusmenu: ask the application to show its own context menu. */
-            let item = makeMenuItem(_("Show application menu"), null);
-            item.connect("activate", () => {
-                Mainloop.timeout_add(150, () => {
-                    this._callPoint("ContextMenu");
-                    return false;
-                });
-            });
-            menu.addMenuItem(item);
+            this.addNativeMenuItem(menu, () => this._callPoint("ContextMenu"));
         }
     }
 
@@ -1990,9 +2160,7 @@ class SniEntry extends TrayEntry {
             this.menuClient = null;
         }
         if (this.pixmapPath) {
-            try {
-                Gio.File.new_for_path(this.pixmapPath).delete(null);
-            } catch (e) { /* ignore */ }
+            deleteFileAsync(this.pixmapPath);
             this.pixmapPath = null;
         }
         super.destroy();
@@ -2018,14 +2186,21 @@ class XAppEntry extends TrayEntry {
         let owner = proxy.get_name_owner() || proxy.get_name();
         this.resolveProcess(owner, (pid) => {
             this.pending = false;
-            let cmd = pid ? readCmdline(pid).join(" ") : "";
-            if (cmd.indexOf("xapp-sn-watcher") >= 0) {
-                /* Mirror of a StatusNotifier item: the SNI entry covers it. */
-                this.applet.removeEntry(this.key);
-                this.applet.syncSniSoon();
+            if (!pid) {
+                this.refresh();
                 return;
             }
-            this.refresh();
+            readCmdlineAsync(pid, (args) => {
+                if (this.destroyed)
+                    return;
+                if (args.join(" ").indexOf("xapp-sn-watcher") >= 0) {
+                    /* Mirror of a StatusNotifier item: the SNI entry covers it. */
+                    this.applet.removeEntry(this.key);
+                    this.applet.syncSniSoon();
+                    return;
+                }
+                this.refresh();
+            });
         });
 
         this.refresh();
@@ -2037,7 +2212,7 @@ class XAppEntry extends TrayEntry {
                 this.pending = false;
                 this.refresh();
             }
-            return false;
+            return GLib.SOURCE_REMOVE;
         });
     }
 
@@ -2149,26 +2324,9 @@ class XAppEntry extends TrayEntry {
 
         /* If the click opens one of the application's windows, it was not a menu click */
         let opened = false;
-        let hooks = [];
-        let watch = (obj, signal, fn) => hooks.push([obj, obj.connect(signal, fn)]);
-        let isWindow = (win) => !!win && !win.is_override_redirect() && this.windowMatches(win);
-        watch(global.window_manager, "map", (wm, actor) => {
-            if (isWindow(actor.meta_window))
-                opened = true;
+        let unwatch = watchEntryWindows(this, () => {
+            opened = true;
         });
-        watch(global.window_manager, "unminimize", (wm, actor) => {
-            if (isWindow(actor.meta_window))
-                opened = true;
-        });
-        watch(global.display, "notify::focus-window", () => {
-            if (isWindow(global.display.focus_window))
-                opened = true;
-        });
-        let unwatch = () => {
-            for (let [obj, id] of hooks)
-                obj.disconnect(id);
-            hooks = [];
-        };
 
         this.synthClick(1, time);
         let tries = 0;
@@ -2176,7 +2334,7 @@ class XAppEntry extends TrayEntry {
             if (this.destroyed || opened) {
                 unwatch();
                 hider.stop();
-                return false;
+                return GLib.SOURCE_REMOVE;
             }
             /* A popup of the application that is not our own background menu reading: the click's menu */
             if (hider.count() > 0 && !applet._scanBusy) {
@@ -2207,14 +2365,14 @@ class XAppEntry extends TrayEntry {
                         hider.reveal();
                     }
                 });
-                return false;
+                return GLib.SOURCE_REMOVE;
             }
             if (++tries >= 6) {
                 unwatch();
                 hider.stop();   // no popup: the click did something else (e.g. opened a window)
-                return false;
+                return GLib.SOURCE_REMOVE;
             }
-            return true;
+            return GLib.SOURCE_CONTINUE;
         });
     }
 
@@ -2256,7 +2414,7 @@ class XAppEntry extends TrayEntry {
         Mainloop.timeout_add(60, () => {
             if (!this.destroyed)
                 this.proxy.call_button_release(x, y, button, t, o, null, null);
-            return false;
+            return GLib.SOURCE_REMOVE;
         });
     }
 
@@ -2330,7 +2488,7 @@ class XAppEntry extends TrayEntry {
         this._refreshTimer = Mainloop.timeout_add(delay || 500, () => {
             this._refreshTimer = 0;
             this.refreshNative(retries || 0);
-            return false;
+            return GLib.SOURCE_REMOVE;
         });
     }
 
@@ -2353,7 +2511,7 @@ class XAppEntry extends TrayEntry {
         let watchdog = Mainloop.timeout_add(6000, () => {
             watchdog = 0;
             applet._scanBusy = false;
-            return false;
+            return GLib.SOURCE_REMOVE;
         });
         this.scanNative(() => this.synthClick(button), () => {
             if (watchdog) {
@@ -2366,33 +2524,21 @@ class XAppEntry extends TrayEntry {
 
     fillMenu(menu) {
         /* No "Open ..." entry for applications whose left click shows a menu instead of a window */
-        let added = false;
-        if (this.applet.showOpenEntry && !this.primaryIsMenu && !this.openSuppressed()) {
-            this.addOpenItem(menu, () => {
-                let t = Clutter.get_current_event_time();
-                this._sawPopup = false;
-                this.applet.runOpen(this, () => this.primaryClick(t), () => this._sawPopup);
-            });
-            added = true;
-        }
+        let wantOpen = this.applet.showOpenEntry && !this.primaryIsMenu && !this.openSuppressed();
+        let open = wantOpen ? () => {
+            let t = Clutter.get_current_event_time();
+            this._sawPopup = false;
+            this.applet.runOpen(this, () => this.primaryClick(t), () => this._sawPopup);
+        } : null;
 
         if (this.gtkItems) {
-            let source = new GtkMenuSource(this.gtkItems, this);
-            if (added)
-                menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
-            source.populate(menu);
+            this.addMenuItems(menu, new GtkMenuSource(this.gtkItems, this), open);
         } else if (!this.canTranslateNative()) {
             /* Translation unavailable: let the application show its own menu. */
+            if (open)
+                this.addOpenItem(menu, open);
             menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
-            let item = makeMenuItem(_("Show application menu"), null);
-            item.connect("activate", () => {
-                Mainloop.timeout_add(150, () => {
-                    if (!this.destroyed)
-                        this.synthClick(3);
-                    return false;
-                });
-            });
-            menu.addMenuItem(item);
+            this.addNativeMenuItem(menu, () => this.synthClick(3));
         }
     }
 
@@ -2423,6 +2569,7 @@ class EmbeddedEntry extends TrayEntry {
         this.trayIcon = trayIcon;
         this.role = role || trayIcon.wm_class || "";
         this._eventId = 0;
+        this._hovered = false;
 
         let pid = 0;
         let title = "";
@@ -2432,8 +2579,14 @@ class EmbeddedEntry extends TrayEntry {
         } catch (e) { /* ignore */ }
         if (pid) {
             this.pid = pid;
-            this.appInfo = resolveApp(pid);
             this.processResolved = true;
+            resolveAppAsync(pid, (app) => {
+                if (this.destroyed || !app)
+                    return;
+                this.appInfo = app;
+                this.setTooltipText(GLib.markup_escape_text(app.name, -1));
+                this.updateVisibility();
+            });
         }
 
         /* Same set-up as the stock System Tray applet: centred, filled vertically, and only shown and made
@@ -2442,7 +2595,6 @@ class EmbeddedEntry extends TrayEntry {
         trayIcon.set_y_align(Clutter.ActorAlign.FILL);
         this.actor.set_y_align(Clutter.ActorAlign.FILL);
         this.icon_holder.set_child(trayIcon);
-        this.label.hide();
         trayIcon.visible = false;
         trayIcon.opacity = 0;
         this.updateVisibility();
@@ -2451,7 +2603,7 @@ class EmbeddedEntry extends TrayEntry {
         this._activateTimer = Mainloop.timeout_add(1000, () => {
             this._activateTimer = 0;
             this._activateIcon();
-            return false;
+            return GLib.SOURCE_REMOVE;
         });
 
         /* When another applet (e.g. Drawer) hides and re-shows us, the embedded window must be mapped again */
@@ -2478,7 +2630,7 @@ class EmbeddedEntry extends TrayEntry {
                 this.trayIcon.opacity = 255;
                 this.resize();
             }
-            return false;
+            return GLib.SOURCE_REMOVE;
         });
     }
 
@@ -2625,14 +2777,13 @@ class EmbeddedEntry extends TrayEntry {
         Mainloop.timeout_add(60, () => {
             if (!this.destroyed)
                 send(Clutter.EventType.BUTTON_RELEASE);
-            return false;
+            return GLib.SOURCE_REMOVE;
         });
     }
 
     matchNames() { return [this.role]; }
     fallbackName() { return this.role; }
     sortName() { return String(this.role).toLowerCase(); }
-    computeVisible() { return true; }
 
     /* The icon handles its own clicks (see _onTrayEvent); the wrapper must not act on them */
     forwardsRaw(button) { return true; }
@@ -2823,9 +2974,7 @@ class UnifiedTrayApplet extends Applet.Applet {
         this.sortEntries();
         this.learnedNoOpen = "";
         this.menuCache = {};
-        try {
-            Gio.File.new_for_path(this._menuCachePath()).delete(null);
-        } catch (e) { /* none stored */ }
+        deleteFileAsync(this._menuCachePath());
         for (let e of this.entries.values()) {
             e.noopCount = 0;
             if (e.kind === "xapp") {
@@ -2864,17 +3013,14 @@ class UnifiedTrayApplet extends Applet.Applet {
         }
         let hadWindow = entry.hasWindow();
         let done = false;
-        let hooks = [];
+        let unwatch = null;
         let timer = 0;
         let finish = (happened) => {
             if (done)
                 return;
             done = true;
-            for (let [obj, id] of hooks) {
-                try {
-                    obj.disconnect(id);
-                } catch (e) { /* ignore */ }
-            }
+            if (unwatch)
+                unwatch();
             if (timer) {
                 Mainloop.source_remove(timer);
                 timer = 0;
@@ -2890,24 +3036,11 @@ class UnifiedTrayApplet extends Applet.Applet {
                 this.markLearned(entry.stableId());
             }
         };
-        try {
-            hooks.push([global.window_manager, global.window_manager.connect("map", (wm, actor) => {
-                if (entry.windowMatches(actor.meta_window))
-                    finish(true);
-            })]);
-            hooks.push([global.window_manager, global.window_manager.connect("unminimize", (wm, actor) => {
-                if (entry.windowMatches(actor.meta_window))
-                    finish(true);
-            })]);
-            hooks.push([global.display, global.display.connect("notify::focus-window", () => {
-                if (entry.windowMatches(global.display.focus_window))
-                    finish(true);
-            })]);
-        } catch (e) { /* observation is best effort */ }
+        unwatch = watchEntryWindows(entry, () => finish(true));
         timer = Mainloop.timeout_add(1800, () => {
             timer = 0;
             finish(false);
-            return false;
+            return GLib.SOURCE_REMOVE;
         });
         action();
     }
@@ -2918,28 +3051,31 @@ class UnifiedTrayApplet extends Applet.Applet {
     }
 
     loadMenuCache() {
-        try {
-            let [ok, data] = GLib.file_get_contents(this._menuCachePath());
-            if (!ok)
+        readFileAsync(this._menuCachePath(), (text) => {
+            if (!text || this._shuttingDown)
                 return;
-            let obj = JSON.parse(bytesToString(data));
+            let obj;
+            try {
+                obj = JSON.parse(text);
+            } catch (e) {
+                return;
+            }
             for (let [key, items] of Object.entries(obj)) {
-                if (Array.isArray(items))
+                if (Array.isArray(items) && !(key in this.menuCache))
                     this.menuCache[key] = { items: items, epoch: 0, sig: JSON.stringify(items) };   // epoch 0: ids not usable
             }
-        } catch (e) { /* no stored menus yet */ }
+        });
     }
 
     _saveMenuCache() {
+        let out = {};
         try {
-            let out = {};
             for (let [key, rec] of Object.entries(this.menuCache))
                 out[key] = JSON.parse(rec.sig);
-            GLib.mkdir_with_parents(GLib.build_filenamev([GLib.get_user_cache_dir(), "unified-tray"]), 0o755);
-            GLib.file_set_contents(this._menuCachePath(), JSON.stringify(out));
         } catch (e) {
-            warn("could not store menus", e);
+            return;
         }
+        writeFileAsync(this._menuCachePath(), JSON.stringify(out));
     }
 
     cachedMenu(id, button) {
@@ -3011,9 +3147,7 @@ class UnifiedTrayApplet extends Applet.Applet {
     }
 
     on_panel_edit_mode_changed() {
-        this.menu.close(false);
-        if (this.overflowMenu)
-            this.overflowMenu.close(false);
+        this._closeMenus();
     }
 
     on_orientation_changed(orientation) {
@@ -3086,11 +3220,16 @@ class UnifiedTrayApplet extends Applet.Applet {
         this.manager_container.set_child_at_index(button, this.autohideButtonPosition === "start" ? 0 : last);
     }
 
-    /* ---- reordering by drag and drop (panel edit mode, Shift/Ctrl + drag) ---- */
-    dragBegan(entry) {
+    /* Close the icon menu and the hidden icons menu (a drag or panel edit mode starts) */
+    _closeMenus() {
         this.menu.close(false);
         if (this.overflowMenu)
             this.overflowMenu.close(false);
+    }
+
+    /* ---- reordering by drag and drop (panel edit mode, Shift/Ctrl + drag) ---- */
+    dragBegan(entry) {
+        this._closeMenus();
         this._setOverflowDropHighlight(false);
         this._dragOrder = this.manager_container.get_children();
         this._dropAccepted = false;
@@ -3292,7 +3431,7 @@ class UnifiedTrayApplet extends Applet.Applet {
                 warn("preparing the menu of " + entry.displayName() + " took too long; showing what is available");
                 finish(true);
             }
-            return false;
+            return GLib.SOURCE_REMOVE;
         });
         entry.prepareMenu(finish);
     }
@@ -3423,7 +3562,7 @@ class UnifiedTrayApplet extends Applet.Applet {
             /* After the new items are laid out: same scroll position, same item highlighted */
             Mainloop.idle_add(() => {
                 if (this._menuSection !== section || !this.menu.isOpen)
-                    return false;
+                    return GLib.SOURCE_REMOVE;
                 try {
                     if (scrollPos > 0)
                         scroll.get_vscroll_bar().get_adjustment().value = scrollPos;
@@ -3431,7 +3570,7 @@ class UnifiedTrayApplet extends Applet.Applet {
                     if (item && item.actor && item.actor.reactive)
                         item.actor.grab_key_focus();
                 } catch (e) { /* only cosmetic */ }
-                return false;
+                return GLib.SOURCE_REMOVE;
             });
         }
     }
@@ -3449,7 +3588,7 @@ class UnifiedTrayApplet extends Applet.Applet {
                         Mainloop.idle_add(() => {
                             if (this._menuScroll === scroll)
                                 this._updateMenuScrollbar(scroll, section);
-                            return false;
+                            return GLib.SOURCE_REMOVE;
                         });
                     });
                     walk(item.menu);
@@ -3512,54 +3651,25 @@ class UnifiedTrayApplet extends Applet.Applet {
      * user simply gets the application's own menu).
      */
     hidePopupsFor(pid) {
-        let hidden = [];
-        let signalId = 0;
-        let timer = 0;
-        let stopped = false;
-
+        let watcher = watchPopups(pid, true);
+        let timer = Mainloop.timeout_add(6000, () => {
+            timer = 0;
+            watcher.stop();
+            return GLib.SOURCE_REMOVE;
+        });
         let stop = () => {
-            if (stopped)
-                return;
-            stopped = true;
-            if (signalId) {
-                global.window_manager.disconnect(signalId);
-                signalId = 0;
-            }
+            watcher.stop();
             if (timer) {
                 Mainloop.source_remove(timer);
                 timer = 0;
             }
         };
-
-        try {
-            signalId = global.window_manager.connect("map", (wm, actor) => {
-                try {
-                    let win = actor.meta_window;
-                    if (win && win.get_pid() === pid && win.is_override_redirect()) {
-                        actor.opacity = 0;
-                        hidden.push(actor);
-                    }
-                } catch (e) { /* ignore */ }
-            });
-        } catch (e) {
-            signalId = 0;
-        }
-        timer = Mainloop.timeout_add(6000, () => {
-            timer = 0;
-            stop();
-            return false;
-        });
-
         return {
             stop: stop,
-            count: () => hidden.length,
+            count: () => watcher.count(),
             reveal: () => {
                 stop();
-                for (let actor of hidden) {
-                    try {
-                        actor.opacity = 255;
-                    } catch (e) { /* ignore */ }
-                }
+                watcher.reveal();
             }
         };
     }
@@ -3573,7 +3683,7 @@ class UnifiedTrayApplet extends Applet.Applet {
      * the saved icon order uses. "pin" keeps an icon in the panel for good.
      */
     _autohidePath() {
-        return GLib.build_filenamev([GLib.get_user_config_dir(), "unified-tray", "autohide.json"]);
+        return GLib.build_filenamev([GLib.get_user_state_dir(), UUID, "autohide.json"]);
     }
 
     _today() {
@@ -3583,37 +3693,40 @@ class UnifiedTrayApplet extends Applet.Applet {
     _loadAutohide() {
         this.autohide = { clock: 0, icons: {} };
         this._autohideDirty = false;
-        try {
-            let [ok, data] = GLib.file_get_contents(this._autohidePath());
-            if (!ok)
+        this._autohideReady = false;   // nothing is saved before the stored state is in
+        let apply = (text) => {
+            this._autohideReady = true;
+            if (this._shuttingDown)
                 return;
-            let obj = JSON.parse(bytesToString(data));
-            if (!obj || typeof obj.clock !== "number" || !obj.icons || typeof obj.icons !== "object")
-                return;
-            let today = this._today();
-            for (let [key, rec] of Object.entries(obj.icons)) {
-                if (!rec || typeof rec.used !== "number")
-                    continue;
-                if (!rec.pin && typeof rec.day === "number" && today - rec.day > AUTOHIDE_FORGET_DAYS) {
-                    this._autohideDirty = true;   // not seen for months: forget it
-                    continue;
-                }
-                this.autohide.icons[key] = rec;
+            let obj = null;
+            try {
+                obj = text ? JSON.parse(text) : null;
+            } catch (e) {
+                obj = null;
             }
-            this.autohide.clock = obj.clock;
-        } catch (e) { /* nothing stored yet */ }
+            if (obj && typeof obj.clock === "number" && obj.icons && typeof obj.icons === "object") {
+                let today = this._today();
+                for (let [key, rec] of Object.entries(obj.icons)) {
+                    if (!rec || typeof rec.used !== "number")
+                        continue;
+                    if (!rec.pin && typeof rec.day === "number" && today - rec.day > AUTOHIDE_FORGET_DAYS) {
+                        this._autohideDirty = true;   // not seen for months: forget it
+                        continue;
+                    }
+                    this.autohide.icons[key] = rec;
+                }
+                this.autohide.clock = obj.clock;
+            }
+            this._saveAutohide();   // store the state again if icons were forgotten
+        };
+        readFileAsync(this._autohidePath(), apply);
     }
 
     _saveAutohide() {
-        if (!this._autohideDirty || !this.autohide)
+        if (!this._autohideReady || !this._autohideDirty || !this.autohide)
             return;
-        try {
-            GLib.mkdir_with_parents(GLib.path_get_dirname(this._autohidePath()), 0o755);
-            GLib.file_set_contents(this._autohidePath(), JSON.stringify(this.autohide));
-            this._autohideDirty = false;
-        } catch (e) {
-            warn("could not store which icons are in use", e);
-        }
+        this._autohideDirty = false;
+        writeFileAsync(this._autohidePath(), JSON.stringify(this.autohide));
     }
 
     _autohideLimit() {
@@ -3796,30 +3909,17 @@ class UnifiedTrayApplet extends Applet.Applet {
      */
     _startTempVisit(entry) {
         this._endTempVisit(entry, true);
-        let visit = { start: GLib.get_monotonic_time(), popups: new Set(), mapId: 0, timer: 0 };
+        let visit = { start: GLib.get_monotonic_time(), popups: null, timer: 0 };
         entry._tempVisit = visit;
-        if (entry.pid) {
-            try {
-                visit.mapId = global.window_manager.connect("map", (wm, actor) => {
-                    try {
-                        let win = actor.meta_window;
-                        if (win && win.get_pid() === entry.pid && win.is_override_redirect()) {
-                            visit.popups.add(actor);
-                            actor.connect("destroy", () => visit.popups.delete(actor));
-                        }
-                    } catch (e) { /* ignore */ }
-                });
-            } catch (e) {
-                visit.mapId = 0;
-            }
-        }
+        if (entry.pid)
+            visit.popups = watchPopups(entry.pid, false);
         visit.timer = Mainloop.timeout_add(500, () => {
             if (entry._tempVisit === visit && !entry.destroyed && this._tempVisitBusy(entry, visit))
-                return true;
+                return GLib.SOURCE_CONTINUE;
             visit.timer = 0;
             if (entry._tempVisit === visit)
                 this._endTempVisit(entry);
-            return false;
+            return GLib.SOURCE_REMOVE;
         });
         entry.updateVisibility();
     }
@@ -3829,7 +3929,7 @@ class UnifiedTrayApplet extends Applet.Applet {
             return true;
         if (this.menuEntry === entry)
             return true;
-        if (visit.popups.size > 0)
+        if (visit.popups && visit.popups.count() > 0)
             return true;
         /* Ends with the pointer off the tray; isAutoHidden() would keep it shown till then anyway */
         return this._trayBusy();
@@ -3840,15 +3940,14 @@ class UnifiedTrayApplet extends Applet.Applet {
         if (!visit)
             return;
         entry._tempVisit = null;
-        if (visit.mapId) {
-            global.window_manager.disconnect(visit.mapId);
-            visit.mapId = 0;
+        if (visit.popups) {
+            visit.popups.stop();
+            visit.popups = null;
         }
         if (visit.timer) {
             Mainloop.source_remove(visit.timer);
             visit.timer = 0;
         }
-        visit.popups.clear();
         if (!quiet && !entry.destroyed)
             entry.updateVisibility();
     }
@@ -3918,7 +4017,7 @@ class UnifiedTrayApplet extends Applet.Applet {
                 } catch (e) {
                     warn("checking for unused icons failed", e);
                 }
-                return true;
+                return GLib.SOURCE_CONTINUE;
             });
         } else if (!want && this._autohideTimer) {
             Mainloop.source_remove(this._autohideTimer);
@@ -4212,7 +4311,7 @@ class UnifiedTrayApplet extends Applet.Applet {
         timer = Mainloop.timeout_add(600, () => {   // in case the menu is never hidden
             timer = 0;
             this._finishOverflowClose();
-            return false;
+            return GLib.SOURCE_REMOVE;
         });
     }
 
@@ -4264,7 +4363,7 @@ class UnifiedTrayApplet extends Applet.Applet {
             Mainloop.timeout_add(150, () => {
                 if (!entry.destroyed && entry.actor.visible && entry.actor.get_parent() === this.manager_container)
                     entry.replayClick(pending.button);
-                return false;
+                return GLib.SOURCE_REMOVE;
             });
         }
     }
@@ -4332,8 +4431,8 @@ class UnifiedTrayApplet extends Applet.Applet {
         if (ctxEntry) {
             let name = ctxEntry.displayName();
             this._hideNowItem.label.set_text((this.isVisiting(ctxEntry) ? _("Keep %s in the panel") : _("Hide %s now"))
-                .replace("%s", name));
-            this._pinNowItem.label.set_text(_("Pin %s to the panel").replace("%s", name));
+                .format(name));
+            this._pinNowItem.label.set_text(_("Pin %s to the panel").format(name));
             this._pinNowItem.setToggleState(!!this._autohideRecord(ctxEntry).pin);
         }
 
@@ -4437,7 +4536,7 @@ class UnifiedTrayApplet extends Applet.Applet {
             this._sniPoll = Mainloop.timeout_add_seconds(5, () => {
                 if (this.watcherPresent)
                     this._syncSni();
-                return true;
+                return GLib.SOURCE_CONTINUE;
             });
         }
         if (this.watcherSubIds.length === 0) {
@@ -4497,7 +4596,7 @@ class UnifiedTrayApplet extends Applet.Applet {
             Mainloop.timeout_add(delay, () => {
                 if (this.watcherPresent)
                     this._syncSni();
-                return false;
+                return GLib.SOURCE_REMOVE;
             });
         }
     }
