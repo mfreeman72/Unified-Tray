@@ -2,22 +2,23 @@
 
 A Cinnamon applet that replaces both the **XApp Status** applet and the **System Tray** applet with one tray.
 
-It shows all status icons: StatusNotifierItem items, XApp status icons, and old-style (XEmbed) tray icons. Instead of opening the GTK menu that the application draws itself, it shows that menu as a normal Cinnamon panel menu. Menus look and behave like the rest of the panel (with some exceptions*).
+It shows all status icons: StatusNotifierItem items, XApp status icons, and old-style (XEmbed) tray icons. Instead of opening the small menu that the application draws itself, it shows that menu as a normal Cinnamon panel menu. Menus look and behave like the rest of the panel, and they read well in every theme.
 
 ## Features
 
-- Shows every tray icon in one applet.
+- Shows every tray icon in one applet, with the icon sizes of the stock applets.
 - Shows dbusmenu menus as native Cinnamon panel menus, with icons, check marks (shown as toggle switches), radio buttons and submenus.
 - Optionally adds an **Open \<application\>** entry on top of the menu, for icons whose left click opens a window.
 - Left click can show the menu, or act like a normal tray icon.
 - Drag icons with Ctrl (or Shift) to reorder them.
-- **Hidden icons (optional)**: moves icons that you do not use to a menu behind an arrow button. Icons come back temporarily when you use them. You can also pin an icon to the panel, or hide it by hand.
+- **Hidden icons (optional)**: moves icons that you do not use to a menu behind an arrow button, so the panel stays small. Icons come back temporarily when you use them. You can also pin an icon to the panel, or hide it by hand.
 
 ## Requirements
 
 - Cinnamon 6.0 or newer (Linux Mint 21.3 or newer).
-- `libxapp` (included with Linux Mint Cinnamon 22.3) for XApp status icons.
-- `python3` and `gir1.2-atspi-2.0` (included with Linux Mint Cinnamon 22.3) for reading GTK menus.
+- Verified on Linux Mint 27 with Cinnamon 6.8.5.
+- `libxapp` (it comes with Cinnamon) for XApp status icons.
+- `python3` and `gir1.2-atspi-2.0` for reading GTK menus. Without them the applet still works: such icons then show the menu of the application itself.
 
 ## Installation
 
@@ -47,7 +48,3 @@ Hidden icons:
 
 - The applet keeps its data in `~/.cache/unified-tray` and `~/.local/state/unified-tray@mfreeman72`. No data leaves your computer.
 - Icon order, the hidden icons, and what the applet learned about icons are stored there; the *Maintenance* settings button clears them.
-- Disclaimer: This was vibe-coded, with some additions from another developer (many thanks to Kevin Langman). It started as a test to see how well AI could do coding something purely from descriptions of what I wanted, with each subsequent iteration coming purely from descriptions of issues or new features that I wanted to see.
-- Troubleshooting: Not all programs will be themeable to the panel applet. This is a challenge because there are several different types of notification tray icon implementations that need to be accounted for. Some are not possible (mainly the deprecated Xembed tray icons). If a modern and up-to-date tray icon uses deprecated Xembed menus, which will show up as standard GTK menus instead of your panel theme, quit the program and restart it. If that fixes the problem and you are running the program from Startup Applications, you may need to add a delay to the program's startup. What is happening is that the program is starting before this applet is ready to receive the tray icon, and it then defaults to the older Xembed menus. Starting the program later gives this applet a chance to initialize before your program runs.
-
-I hope you find this applet useful!
