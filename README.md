@@ -1,6 +1,19 @@
 # Unified-Tray
 Replaces both the XApp Status and System Tray applets included with Cinnamon. Shows all status icons, but renders as menus as native Cinnamon panel menus, where possible. It can optionally work in the same way as normal tray icons, or left-click can always open a window, with an 'Open &lt;Application>' entry at the top for apps whose icon opens a window.
 
+## Installation from this repository
+
+The applet files are in `unified-tray@mfreeman72/files/unified-tray@mfreeman72`. To install the applet by hand:
+
+1. Copy that folder into `~/.local/share/cinnamon/applets/`:
+
+   ```sh
+   cp -r unified-tray@mfreeman72/files/unified-tray@mfreeman72 ~/.local/share/cinnamon/applets/
+   ```
+
+2. Restart Cinnamon: press Alt+F2, type `r`, and press Enter.
+3. Open **System Settings → Applets**. Remove the **XApp Status** and **System Tray** applets, then add **Unified Tray**.
+
 Disclaimer: This was vibe-coded, with some additions from another developer (many thanks to Kevin Langman). It started as a test to see how well AI could do coding something purely from descriptions of what I wanted, with each subsequent iteration coming purely from descriptions of issues or new features that I wanted to see.
 
 My goal with this addon:
