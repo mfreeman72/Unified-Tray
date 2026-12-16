@@ -2831,19 +2831,24 @@ class UnifiedTrayApplet extends Applet.Applet {
         this._scaleUpdateId = 0;
 
         this.trayManager = null;
+        this._legacyManaged = false;
         this.xappMonitor = null;
         this.watcherId = 0;
         this.hostOwnId = 0;
         this.hostName = "";
+        this.hostReady = false;
+        this.hostRegistered = false;
+        this.watcherPresent = false;
         this.watcherSubIds = [];
+        this._suppressedSni = new Set();
+        this._shuttingDown = false;
+        this._overflowClosedAt = 0;
 
         this.gtkBridge = new GtkMenuBridge(metadata.path + "/gtk-menu-helper.py");
         this.menuCache = {};          // stored translated menus: "<id>|<button>" -> {items, epoch, sig}
         this._scanBusy = false;
         this._menuClosedAt = 0;
-        this._suppressedSni = new Set();
-        this.loadMenuCache();
-        this._loadAutohide();
+        this.signalManager = new SignalManager.SignalManager(null);
 
         this.setAllowedLayout(Applet.AllowedLayout.BOTH);
 
@@ -2862,16 +2867,33 @@ class UnifiedTrayApplet extends Applet.Applet {
             handleDragOver: (...args) => this.handleDragOver(...args),
             acceptDrop: (...args) => this.acceptDrop(...args)
         };
-        this._stage("overflow button", () => this._createOverflowButton());
 
+        /*
+         * Open the three tray protocols first, before building menus and the rest of the UI.
+         * Programs that start at login look for a tray as soon as they run; every step done
+         * before the protocols are open is time in which they may fall back to an older
+         * protocol or give up. Receiving icons needs only the container above and the
+         * signal manager; the UI below is ready before any signal handler can run.
+         */
+        this._stage("xapp", () => this._startXApp());
+        this._stage("statusnotifier", () => this._startSni());
+        this._stage("legacy tray", () => this._startLegacy());
+
+        this.loadMenuCache();
+        this._loadAutohide();
+
+        /* Settings come next: the icon handlers read them */
         this._stage("settings", () => this._bindSettings(metadata, instanceId));
+        /* Icons that already exist (e.g. after a Cinnamon restart) */
+        this._stage("existing xapp icons", () => this._listExistingXAppIcons());
+
+        this._stage("overflow button", () => this._createOverflowButton());
         this._stage("menu", () => this._createMenu());
         this._stage("autohide", () => {
             this._createKeepMenu();
             this._syncAutohideTimer();
         });
 
-        this.signalManager = new SignalManager.SignalManager(null);
         this._stage("signals", () => {
             let connect = (obj, sig, cb) => {
                 try {
@@ -2888,13 +2910,6 @@ class UnifiedTrayApplet extends Applet.Applet {
             connect(this.panel, "icon-size-changed", this.refreshIcons);
             connect(global, "scale-changed", this.ui_scale_changed);
         });
-
-        /* The legacy tray starts in on_applet_added_to_panel(): manage_screen() reads the theme of
-         * this.actor, which only works once the actor is on the stage */
-        if (this.actor.get_stage())
-            this._stage("legacy tray", () => this._startLegacy());
-        this._stage("xapp", () => this._startXApp());
-        this._stage("statusnotifier", () => this._startSni());
 
     }
 
@@ -4494,16 +4509,30 @@ class UnifiedTrayApplet extends Applet.Applet {
             return;
         }
         try {
+            /* Creating the monitor also owns an org.x.StatusIconMonitor bus name, which makes
+             * xapp-sn-watcher publish org.kde.StatusNotifierWatcher and starts it when needed. */
             this.xappMonitor = new XApp.StatusIconMonitor();
             this.signalManager.connect(this.xappMonitor, "icon-added", (m, proxy) => this._addXApp(proxy), this);
             this.signalManager.connect(this.xappMonitor, "icon-removed", (m, proxy) => this._removeXApp(proxy), this);
-            let existing = typeof this.xappMonitor.list_icons === "function" ? this.xappMonitor.list_icons() : [];
+        } catch (e) {
+            this.xappMonitor = null;
+            warn("could not start XApp status icon monitor", e);
+        }
+    }
+
+    /* Icons that already exist when the monitor starts (e.g. after a Cinnamon restart) */
+    _listExistingXAppIcons() {
+        let monitor = this.xappMonitor;
+        if (!monitor)
+            return;
+        try {
+            let existing = typeof monitor.list_icons === "function" ? monitor.list_icons() : [];
             if (existing && typeof existing[Symbol.iterator] === "function") {
                 for (let proxy of existing)
                     this._addXApp(proxy);
             }
         } catch (e) {
-            warn("could not start XApp status icon monitor", e);
+            warn("could not list existing XApp icons", e);
         }
     }
 
@@ -4527,6 +4556,28 @@ class UnifiedTrayApplet extends Applet.Applet {
         this.watcherId = Gio.bus_watch_name(Gio.BusType.SESSION, SNI_WATCHER, Gio.BusNameWatcherFlags.NONE,
             () => this._onWatcherAppeared(),
             () => this._onWatcherVanished());
+
+        /* Own the host name at once, in parallel with waiting for the watcher */
+        this.hostName = "org.kde.StatusNotifierHost-" + GLib.get_monotonic_time() + "-" + this.instance_id;
+        this.hostOwnId = Gio.bus_own_name(Gio.BusType.SESSION, this.hostName,
+            Gio.BusNameOwnerFlags.NONE,
+            () => { /* bus acquired */ },
+            () => {
+                this.hostReady = true;
+                this._registerHostIfReady();
+            },
+            () => {
+                this.hostReady = false;
+                this.hostRegistered = false;
+            });
+    }
+
+    /* Register as a host once both the watcher and our host name are there */
+    _registerHostIfReady() {
+        if (!this.watcherPresent || !this.hostReady || this.hostRegistered)
+            return;
+        this.hostRegistered = true;
+        this._registerHostAndList();
     }
 
     _onWatcherAppeared() {
@@ -4553,16 +4604,7 @@ class UnifiedTrayApplet extends Applet.Applet {
                 }));
         }
 
-        if (!this.hostOwnId) {
-            this.hostName = "org.kde.StatusNotifierHost-" + GLib.get_monotonic_time() + "-" + this.instance_id;
-            this.hostOwnId = Gio.bus_own_name(Gio.BusType.SESSION, this.hostName,
-                Gio.BusNameOwnerFlags.NONE,
-                () => { /* bus acquired */ },
-                () => this._registerHostAndList(),
-                () => { /* name lost */ });
-        } else {
-            this._registerHostAndList();
-        }
+        this._registerHostIfReady();
     }
 
     _registerHostAndList() {
@@ -4603,6 +4645,7 @@ class UnifiedTrayApplet extends Applet.Applet {
 
     _onWatcherVanished() {
         this.watcherPresent = false;
+        this.hostRegistered = false;
         this._suppressedSni.clear();
         for (let [key, entry] of Array.from(this.entries.entries())) {
             if (entry.kind === "sni")
@@ -4625,25 +4668,43 @@ class UnifiedTrayApplet extends Applet.Applet {
 
     /* ---- legacy XEmbed ---- */
     _startLegacy() {
-        if (this.trayManager)
+        if (this.trayManager && this._legacyManaged)
             return;
-        try {
-            this.trayManager = new Cinnamon.TrayManager();
-            this.trayManager.connect("tray-icon-added", (o, icon, role) => this._addLegacy(icon, role));
-            this.trayManager.connect("tray-icon-removed", (o, icon) => this._removeLegacy(icon));
-            if (!this._manageTray(this.trayManager)) {
+        let themeWidget = this._legacyThemeWidget();
+        if (!themeWidget)
+            return;   // no widget on the stage yet: on_applet_added_to_panel() tries again
+        if (!this.trayManager) {
+            try {
+                this.trayManager = new Cinnamon.TrayManager();
+                this.trayManager.connect("tray-icon-added", (o, icon, role) => this._addLegacy(icon, role));
+                this.trayManager.connect("tray-icon-removed", (o, icon) => this._removeLegacy(icon));
+            } catch (e) {
+                warn("could not start legacy tray support (is another System Tray applet loaded?)", e);
                 this.trayManager = null;
                 return;
             }
-        } catch (e) {
-            warn("could not start legacy tray support (is another System Tray applet loaded?)", e);
-            this.trayManager = null;
         }
+        if (this._manageTray(this.trayManager, themeWidget))
+            this._legacyManaged = true;
+        else
+            this.trayManager = null;
+    }
+
+    /* manage_screen() reads the theme of the widget it gets, so it must be on the stage already. The stock
+     * System Tray applet hands it the panel; this.actor only works once Cinnamon has added it to the panel. */
+    _legacyThemeWidget() {
+        for (let w of [this.actor, this.panel && this.panel.actor, Main.layoutManager && Main.layoutManager.panelBox]) {
+            try {
+                if (w && w.get_stage())
+                    return w;
+            } catch (e) { /* try the next one */ }
+        }
+        return null;
     }
 
     /* The signature of manage_screen differs between Cinnamon releases */
-    _manageTray(manager) {
-        for (let args of [[this.actor], [global.screen, this.actor], [global.display, this.actor]]) {
+    _manageTray(manager, themeWidget) {
+        for (let args of [[themeWidget], [global.screen, themeWidget], [global.display, themeWidget]]) {
             try {
                 manager.manage_screen(...args);
                 return true;
@@ -4709,6 +4770,10 @@ class UnifiedTrayApplet extends Applet.Applet {
             Mainloop.source_remove(this._sniPoll);
             this._sniPoll = 0;
         }
+        this._legacyManaged = false;
+        this.watcherPresent = false;
+        this.hostReady = false;
+        this.hostRegistered = false;
         this.gtkBridge.destroy();
         this.xappMonitor = null;
         this.trayManager = null;
