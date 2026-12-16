@@ -2911,6 +2911,7 @@ class UnifiedTrayApplet extends Applet.Applet {
             connect(global, "scale-changed", this.ui_scale_changed);
         });
 
+        this._stage("early start entry", () => this._ensureEarlyHelperEntry());
     }
 
     /* Run one start-up step; a failure is logged but doesn't stop the others. */
@@ -2920,6 +2921,40 @@ class UnifiedTrayApplet extends Applet.Applet {
         } catch (e) {
             global.logError("[" + UUID + "] start-up step '" + name + "' failed: " + e + "\n" + (e && e.stack ? e.stack : ""));
         }
+    }
+
+    /* ---- early tray helper (see early-tray-helper.py) ---- */
+    /*
+     * Programs that start at login ask for a tray before Cinnamon has loaded the panel
+     * applets. A tiny helper that starts at login holds the StatusNotifier watcher ready
+     * until this applet's own monitor exists. This writes its ~/.config/autostart entry.
+     */
+    _ensureEarlyHelperEntry() {
+        let helper = GLib.build_filenamev([this.metadata.path, "early-tray-helper.py"]);
+        if (!GLib.file_test(helper, GLib.FileTest.IS_REGULAR))
+            return;
+        let python = GLib.find_program_in_path("python3") || "python3";
+        let quote = (arg) => '"' + String(arg).replace(/\\/g, "\\\\").replace(/"/g, '\\"')
+            .replace(/`/g, "\\`").replace(/\$/g, "\\$") + '"';
+        let content = [
+            "[Desktop Entry]",
+            "Type=Application",
+            "Name=Unified Tray early start",
+            "Comment=Keeps the tray watcher ready before the Cinnamon panel loads",
+            "Exec=" + quote(python) + " " + quote(helper),
+            "Terminal=false",
+            "NoDisplay=true",
+            "Hidden=false",
+            "X-GNOME-Autostart-enabled=true",
+            "X-GNOME-Autostart-Phase=EarlyInitialization",
+            ""
+        ].join("\n");
+        let path = GLib.build_filenamev([GLib.get_user_config_dir(), "autostart", UUID + "-early.desktop"]);
+        readFileAsync(path, (text) => {
+            if (text === content || this._shuttingDown)
+                return;
+            writeFileAsync(path, content);
+        });
     }
 
     /* ---- settings ---- */
