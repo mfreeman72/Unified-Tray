@@ -171,6 +171,33 @@ MenuButtonTooltip.prototype = {
     }
 };
 
+/* Some applications give a lowercase tooltip (for example "dropbox"). Capitalize the first letter,
+ * but skip leading Pango markup tags, escape sequences and punctuation. */
+function capitalizeTooltip(text) {
+    let i = 0;
+    while (i < text.length) {
+        let ch = text.charAt(i);
+        if (ch === "<") {
+            let end = text.indexOf(">", i + 1);
+            if (end < 0)
+                return text;
+            i = end + 1;
+            continue;
+        }
+        if (ch === "&") {
+            let end = text.indexOf(";", i + 1);
+            if (end < 0)
+                return text;
+            i = end + 1;
+            continue;
+        }
+        if (ch.toUpperCase() !== ch || ch.toLowerCase() !== ch)
+            return text.slice(0, i) + ch.toUpperCase() + text.slice(i + 1);
+        i++;
+    }
+    return text;
+}
+
 function isVertical(orientation) {
     return orientation === St.Side.LEFT || orientation === St.Side.RIGHT;
 }
@@ -1381,6 +1408,7 @@ class TrayEntry {
 
     setTooltipText(tooltipText) {
         if (tooltipText) {
+            tooltipText = capitalizeTooltip(String(tooltipText));
             this._tooltip.preventShow = false;
         } else {
             tooltipText = "";
