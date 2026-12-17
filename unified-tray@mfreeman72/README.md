@@ -62,6 +62,6 @@ Name=org.kde.StatusNotifierWatcher
 Exec=/usr/lib/x86_64-linux-gnu/xapps/xapp-sn-watcher
 ```
 
-- Another way would be to create a script that kills the program and restarts it, then place that run that script as an autostart program, with the needed delay.
+- Another way would be to create a script that kills the program and restarts it, then run that script as an autostart program, with the needed delay.
  
 I hope you find this applet useful!
