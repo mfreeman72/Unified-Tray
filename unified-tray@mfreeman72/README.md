@@ -54,14 +54,5 @@ Hidden icons:
 
 - Not all programs will be themeable to the panel applet. This is a challenge because there are several different types of notification tray icon implementations that need to be accounted for. Some are not possible (mainly the deprecated Xembed tray icons).
 - If a modern and up-to-date tray icon uses deprecated Xembed menus, which will show up as standard GTK menus instead of your panel theme, quit the program and restart it. If that fixes the problem and you are running the program from Startup Applications, you may need to add a delay to the program's startup. What is happening is that the program is starting before this applet is ready to receive the tray icon, and it then defaults to the older Xembed menus. Starting the program later gives this applet a chance to initialize before your program runs.
-- There are some programs that overwrite changes to their startup delay. One way you can solve this is by making the xapp-sn-watcher service run earlier. Create the following location in your Home folder (if it doesn't already exist): `mkdir ~/.local/share/dbus-1/services/`. Then create a service file: `xed StatusNotifierWatcher.service`. In that file, save the following:
 
-```
-[D-BUS Service]
-Name=org.kde.StatusNotifierWatcher
-Exec=/usr/lib/x86_64-linux-gnu/xapps/xapp-sn-watcher
-```
-
-- Another way would be to create a script that kills the program and restarts it, then run that script as an autostart program, with the needed delay.
- 
 I hope you find this applet useful!
