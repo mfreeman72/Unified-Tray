@@ -2913,6 +2913,7 @@ class UnifiedTrayApplet extends Applet.Applet {
         this.menuEntry = null;
         this.menuToken = 0;
         this._scaleUpdateId = 0;
+        this._embeddedSyncId = 0;
 
         this.trayManager = null;
         this.xappMonitor = null;
@@ -2971,6 +2972,7 @@ class UnifiedTrayApplet extends Applet.Applet {
              * listen to the panel signal directly to always receive icon size updates. */
             connect(this.panel, "icon-size-changed", this.refreshIcons);
             connect(global, "scale-changed", this.ui_scale_changed);
+            connect(this.actor, "notify::allocation", this._queueEmbeddedSync);
         });
 
         /* The legacy tray starts in on_applet_added_to_panel(): manage_screen() reads the theme of
@@ -3359,6 +3361,18 @@ class UnifiedTrayApplet extends Applet.Applet {
                 entry.trayIcon.queue_relayout();
             } catch (e) { /* icon gone */ }
         }
+    }
+
+    /* When the panel moves the applet, embedded X windows must move with it */
+    _queueEmbeddedSync() {
+        if (this._embeddedSyncId || this._shuttingDown)
+            return;
+        this._embeddedSyncId = Mainloop.timeout_add(0, () => {
+            this._embeddedSyncId = 0;
+            if (!this._shuttingDown)
+                this._syncEmbeddedPositions();
+            return GLib.SOURCE_REMOVE;
+        });
     }
 
     _overflowAtStart() {
@@ -4855,6 +4869,10 @@ class UnifiedTrayApplet extends Applet.Applet {
         if (this._scaleUpdateId > 0) {
             Mainloop.source_remove(this._scaleUpdateId);
             this._scaleUpdateId = 0;
+        }
+        if (this._embeddedSyncId > 0) {
+            Mainloop.source_remove(this._embeddedSyncId);
+            this._embeddedSyncId = 0;
         }
         if (this.signalManager)
             this.signalManager.disconnectAllSignals();
