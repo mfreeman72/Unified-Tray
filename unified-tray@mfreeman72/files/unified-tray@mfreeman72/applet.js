@@ -477,6 +477,34 @@ function prettyName(raw) {
     return n;
 }
 
+/* Words of an icon name, used to match an icon with its saved place in the icon order */
+function orderWords(text) {
+    let s = prettyName(String(text || ""));
+    s = s.replace(/([a-z0-9])([A-Z])/g, "$1 $2").replace(/([A-Z]+)([A-Z][a-z])/g, "$1 $2");
+    return s.toLowerCase().split(/[^\p{L}\p{N}]+/u).filter(w => w.length >= 2 && !/^\d+$/.test(w));
+}
+
+/* 3: same name; 2: one name starts the other or has the same first word; 1: one name's words contain the other's */
+function orderWordsMatch(a, b) {
+    if (!a.length || !b.length)
+        return 0;
+    let sa = a.join(" ");
+    let sb = b.join(" ");
+    if (sa === sb)
+        return 3;
+    let ca = a.join("");
+    let cb = b.join("");
+    if (ca.length >= 5 && cb.length >= 5 && (ca.indexOf(cb) === 0 || cb.indexOf(ca) === 0))
+        return 2;
+    let shorter = a.length <= b.length ? a : b;
+    let longer = a.length <= b.length ? b : a;
+    if (shorter[0] === longer[0] && shorter.every((w, i) => longer[i] === w))
+        return 2;
+    if (shorter.every(w => longer.indexOf(w) >= 0))
+        return 1;
+    return 0;
+}
+
 function cleanLabel(label) {
     /* mnemonics: "_File" -> "File", "__" -> "_" */
     return String(label || "").replace(/__/g, "\u0001").replace(/_/g, "").replace(/\u0001/g, "_");
@@ -1634,8 +1662,10 @@ class TrayEntry {
                 return;
             }
             resolveAppAsync(pid, (app) => {
-                if (app && !this.destroyed)
+                if (app && !this.destroyed) {
                     this.appInfo = app;
+                    this.notifyOrderChanged();
+                }
                 finish();
             });
         });
@@ -1702,6 +1732,28 @@ class TrayEntry {
     /* Identifies the icon in the saved icon order */
     orderKey() {
         return (this.kind + ":" + (this.stableId() || this.sortName())).toLowerCase();
+    }
+
+    /* Names used to match this icon with its saved place, even when its icon type or id changes */
+    orderAliases() {
+        let list = [this.stableId(), this.sortName(), this.fallbackName()];
+        if (this.appInfo)
+            list.push(this.appInfo.id, this.appInfo.name, this.appInfo.wmClass);
+        return list.filter(x => !!x).map(x => String(x));
+    }
+
+    orderSignature() {
+        return [this.kind, this.orderKey()].concat(this.orderAliases()).join("\u0001");
+    }
+
+    /* Sort again when the icon's name becomes known or changes (it often does after start-up) */
+    notifyOrderChanged() {
+        let sig = this.orderSignature();
+        if (this.destroyed || sig === this._orderSig)
+            return;
+        this._orderSig = sig;
+        if (this.applet)
+            this.applet.sortEntries();
     }
 
     wmClasses() {
@@ -2011,10 +2063,8 @@ class SniEntry extends TrayEntry {
         this._applyTooltip();
         this.setOrientation(this.applet.orientation);
         this.actor.queue_relayout();
-        if (!this._sorted && Object.keys(this.props).length > 0) {
-            this._sorted = true;
-            this.applet.sortEntries();
-        }
+        if (Object.keys(this.props).length > 0 || this.appInfo)
+            this.notifyOrderChanged();
         this.applet.dedupeSni(this);
     }
 
@@ -2288,6 +2338,7 @@ class XAppEntry extends TrayEntry {
         this.updateVisibility();
         this.setOrientation(this.applet.orientation);
         this.actor.queue_relayout();
+        this.notifyOrderChanged();
     }
 
     computeVisible() {
@@ -2614,6 +2665,7 @@ class EmbeddedEntry extends TrayEntry {
                 this.appInfo = app;
                 this.setTooltipText(GLib.markup_escape_text(app.name, -1));
                 this.updateVisibility();
+                this.notifyOrderChanged();
             });
         }
 
@@ -2771,6 +2823,10 @@ class EmbeddedEntry extends TrayEntry {
     resize() {
         let size = this.applet.getPanelIconSize(St.IconType.FULLCOLOR) * global.ui_scale;
         this.trayIcon.set_size(size, size);
+        /* Moving a button does not reallocate its child: make the embedded X window move too */
+        try {
+            this.trayIcon.queue_relayout();
+        } catch (e) { /* icon gone */ }
     }
 
     refresh() {
@@ -3203,14 +3259,73 @@ class UnifiedTrayApplet extends Applet.Applet {
         this._shutdown();
     }
 
+    /* How well a saved order token fits an entry: exact key first, then the name words */
+    _orderScore(token, entry) {
+        let lower = String(token || "").toLowerCase();
+        if (lower === entry.orderKey())
+            return 4;
+        let sep = token.indexOf(":");
+        let raw = sep >= 0 ? token.substring(sep + 1) : token;
+        let words = orderWords(raw);
+        if (words.length === 0)
+            return 0;
+        let best = 0;
+        for (let alias of entry.orderAliases()) {
+            let score = orderWordsMatch(words, orderWords(alias));
+            if (score > best)
+                best = score;
+        }
+        return best;
+    }
+
+    /* The one entry a saved token belongs to, or null when none (or more than one) match */
+    _tokenEntry(token, entries) {
+        let bestScore = 0;
+        let best = null;
+        let tie = false;
+        for (let entry of entries) {
+            let score = this._orderScore(token, entry);
+            if (score > bestScore) {
+                bestScore = score;
+                best = entry;
+                tie = false;
+            } else if (score === bestScore && score > 0) {
+                tie = true;
+            }
+        }
+        return (best && !tie) ? best : null;
+    }
+
+    /* Saved place of every icon, matched by name so a changed icon type or id keeps its place */
+    _orderRanks() {
+        let tokens = String(this.iconOrder || "").split("|").filter(k => k);
+        let entries = Array.from(this.entries.values());
+        let ranks = new Map();
+        let scores = new Map();
+        for (let i = 0; i < tokens.length; i++) {
+            let token = tokens[i];
+            let entry = this._tokenEntry(token, entries);
+            if (!entry)
+                continue;
+            let score = this._orderScore(token, entry);
+            let oldScore = scores.get(entry) || 0;
+            let oldRank = ranks.has(entry) ? ranks.get(entry) : -1;
+            if (score > oldScore || (score === oldScore && i > oldRank)) {
+                scores.set(entry, score);
+                ranks.set(entry, i);
+            }
+        }
+        return ranks;
+    }
+
     /* Saved order first; the rest as the stock applet does it: symbolic icons last, then by name */
     sortEntries() {
-        let order = String(this.iconOrder || "").split("|").filter(k => k);
+        let ranks = this._orderRanks();
         let list = Array.from(this.entries.values());
         let isSym = (e) => String(e.iconName || "").includes("-symbolic");
         list.sort((a, b) => {
-            let ia = order.indexOf(a.orderKey());
-            let ib = order.indexOf(b.orderKey());
+            let ia = ranks.has(a) ? ranks.get(a) : -1;
+            let ib = ranks.has(b) ? ranks.get(b) : -1;
             if (ia >= 0 && ib >= 0)
                 return ia - ib;
             if (ia >= 0)
@@ -3232,6 +3347,18 @@ class UnifiedTrayApplet extends Applet.Applet {
                 this.manager_container.set_child_at_index(entry.actor, index++);
         }
         this._placeOverflowButton();
+        this._syncEmbeddedPositions();
+    }
+
+    /* An embedded X window keeps its old place when only its button moves, so ask it to move again */
+    _syncEmbeddedPositions() {
+        for (let entry of this.entries.values()) {
+            if (entry.destroyed || !entry.trayIcon)
+                continue;
+            try {
+                entry.trayIcon.queue_relayout();
+            } catch (e) { /* icon gone */ }
+        }
     }
 
     _overflowAtStart() {
@@ -3275,6 +3402,7 @@ class UnifiedTrayApplet extends Applet.Applet {
                         this.manager_container.set_child_at_index(a, i);
                 } catch (e) { /* icon was removed meanwhile */ }
             });
+            this._syncEmbeddedPositions();
         }
         this._dragOrder = null;
     }
@@ -3297,6 +3425,7 @@ class UnifiedTrayApplet extends Applet.Applet {
         let offset = this._overflowAtStart() ? 1 : 0;
         others.forEach((a, i) => this.manager_container.set_child_at_index(a, i + offset));
         this._placeOverflowButton();
+        this._syncEmbeddedPositions();
         return DND.DragMotionResult.MOVE_DROP;
     }
 
@@ -3344,21 +3473,35 @@ class UnifiedTrayApplet extends Applet.Applet {
 
     /* Remember the current order of the icons */
     _saveOrder() {
-        let keys = this.manager_container.get_children()
-            .map(a => (a._delegate && a._delegate.orderKey) ? a._delegate.orderKey() : null).filter(k => k);
-        this.iconOrder = this._mergeOrder(keys).join("|");
-    }
-
-    /* The new order of the running icons, keeping the saved position of icons that are not running right now */
-    _mergeOrder(visible) {
+        let entries = this.manager_container.get_children()
+            .map(a => a._delegate)
+            .filter(e => e instanceof TrayEntry && !e.destroyed);
+        let result = entries.map(e => e.orderKey());
         let old = String(this.iconOrder || "").split("|").filter(k => k);
-        let result = visible.slice();
-        old.forEach((k, i) => {
-            if (result.indexOf(k) >= 0)
-                return;
-            result.splice((i > 0 ? result.indexOf(old[i - 1]) : -1) + 1, 0, k);
-        });
-        return result;
+        for (let token of old) {
+            if (result.indexOf(token) >= 0)
+                continue;
+            /* Drop old keys of running icons (their icon type or id may have changed) */
+            if (this._tokenEntry(token, entries))
+                continue;
+            let at = result.length;
+            let i = old.indexOf(token);
+            for (let j = i - 1; j >= 0; j--) {
+                let prev = old[j];
+                let idx = result.indexOf(prev);
+                if (idx < 0) {
+                    let owner = this._tokenEntry(prev, entries);
+                    if (owner)
+                        idx = result.indexOf(owner.orderKey());
+                }
+                if (idx >= 0) {
+                    at = idx + 1;
+                    break;
+                }
+            }
+            result.splice(at, 0, token);
+        }
+        this.iconOrder = result.join("|");
     }
 
     /* ---- menu ---- */
@@ -4496,6 +4639,7 @@ class UnifiedTrayApplet extends Applet.Applet {
     _registerEntry(entry) {
         this.entries.set(entry.key, entry);
         this.manager_container.add_actor(entry.actor);
+        entry._orderSig = entry.orderSignature();
         this.sortEntries();
     }
 
