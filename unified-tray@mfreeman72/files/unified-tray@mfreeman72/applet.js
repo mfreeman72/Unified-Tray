@@ -3622,6 +3622,26 @@ class UnifiedTrayApplet extends Applet.Applet {
     }
 
     /*
+     * Another panel applet's menu has to pop shut before this applet's menu opens. The extension
+     * closes it just after asking us to open, and when our menu opens first, the old menu loses key
+     * focus and Cinnamon closes it with the menu animation instead.
+     */
+    _closeOtherAppletMenus() {
+        for (let menu of (global.menuStack || []).slice()) {
+            if (!menu || !menu.isOpen || menu === this.menu || menu === this.overflowMenu)
+                continue;
+            try {
+                let applet = null;
+                for (let actor = menu.sourceActor; actor && !applet; actor = actor.get_parent())
+                    applet = actor._applet || null;
+                if (!applet || menu === applet._applet_context_menu)
+                    continue;
+                menu.close(false);
+            } catch (e) { /* the menu may be going away */ }
+        }
+    }
+
+    /*
      * Used by the Don't Eat Clicks extension when the pointer rests on this applet: open the menu of
      * the actor under the pointer without a click. Returns true when this applet owns that actor (the
      * menu is open or opening), false to leave the normal click path alone.
@@ -3636,6 +3656,7 @@ class UnifiedTrayApplet extends Applet.Applet {
                 return false;
             if (this.menu.isOpen)
                 this.menu.close(false);
+            this._closeOtherAppletMenus();
             this.toggleMenuFor(entry, animate);
             return true;
         }
@@ -3647,6 +3668,7 @@ class UnifiedTrayApplet extends Applet.Applet {
                 return true;
             if (this.menu.isOpen)
                 this.menu.close(false);
+            this._closeOtherAppletMenus();
             this.openOverflow(animate);
             return !!this.overflowMenu && this.overflowMenu.isOpen;
         }
